@@ -5,17 +5,20 @@ import (
 	"github.com/google/uuid"
 	"github.com/nicolasbonnici/gorest/crud"
 	"github.com/nicolasbonnici/gorest/database"
+	"github.com/nicolasbonnici/gorest/logger"
 	"github.com/nicolasbonnici/gorest/processor"
+	"github.com/nicolasbonnici/gorest/rbac"
+	"github.com/nicolasbonnici/gorest/response"
+	"github.com/nicolasbonnici/gorest/router"
 )
 
 type TranslatableResource struct {
-	processor      processor.Processor[Translatable, TranslatableCreateDTO, TranslatableUpdateDTO, TranslatableResponseDTO]
-	service        *TranslatableService
-	translator     *Translator
-	authMiddleware fiber.Handler
+	processor  processor.Processor[Translatable, TranslatableCreateDTO, TranslatableUpdateDTO, TranslatableResponseDTO]
+	service    *TranslatableService
+	translator *Translator
 }
 
-func RegisterTranslatableRoutes(router fiber.Router, db database.Database, config *Config, translator *Translator, authMiddleware fiber.Handler) {
+func RegisterTranslatableRoutes(r fiber.Router, db database.Database, config *Config, translator *Translator) {
 	service := NewTranslatableService(db, config)
 
 	translatableCRUD := crud.New[Translatable](db)
@@ -49,24 +52,21 @@ func RegisterTranslatableRoutes(router fiber.Router, db database.Database, confi
 		WithGetAllHook(hooks.GetAllHook)
 
 	resource := &TranslatableResource{
-		processor:      proc,
-		service:        service,
-		translator:     translator,
-		authMiddleware: authMiddleware,
+		processor:  proc,
+		service:    service,
+		translator: translator,
 	}
 
-	router.Post("/translations", resource.Create)
-	router.Get("/translations/:id", resource.GetByID)
-	router.Get("/translations", resource.GetAll)
-	router.Put("/translations/:id", resource.Update)
-	router.Delete("/translations/:id", resource.Delete)
-	router.Get("/locales", resource.GetLocales)
+	read := rbac.ReadChain(config.chains())
+	write := rbac.WriteChain(db, config.chains())
 
-	if authMiddleware != nil {
-		router.Post("/translations/:type/:id/translate", authMiddleware, resource.Translate)
-	} else {
-		router.Post("/translations/:type/:id/translate", resource.Translate)
-	}
+	router.Mount(r.Get, "/translations/:id", read, resource.GetByID)
+	router.Mount(r.Get, "/translations", read, resource.GetAll)
+	router.Mount(r.Get, "/locales", read, resource.GetLocales)
+	router.Mount(r.Post, "/translations", write, resource.Create)
+	router.Mount(r.Put, "/translations/:id", write, resource.Update)
+	router.Mount(r.Delete, "/translations/:id", write, resource.Delete)
+	router.Mount(r.Post, "/translations/:type/:id/translate", write, resource.Translate)
 }
 
 func (r *TranslatableResource) Create(c fiber.Ctx) error {
@@ -111,7 +111,8 @@ func (r *TranslatableResource) Translate(c fiber.Ctx) error {
 
 	result, err := (*r.translator).Translate(c.Context(), resourceType, resourceID, userID)
 	if err != nil {
-		return fiber.NewError(fiber.StatusInternalServerError, err.Error())
+		logger.Log.Error("Auto-translation failed", "type", resourceType, "id", resourceID, "error", err)
+		return response.SendError(c, fiber.StatusInternalServerError, "")
 	}
 
 	return c.JSON(result)

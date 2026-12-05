@@ -9,74 +9,37 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nicolasbonnici/gorest/database"
+	"github.com/nicolasbonnici/gorest/databasetest"
 	"github.com/nicolasbonnici/gorest/database/postgres"
 	"github.com/nicolasbonnici/gorest/database/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// eagerFakeRows scans a fixed set of Translatable records into the destinations produced by
-// scanTranslatable, letting the eager-load grouping logic be exercised without a real driver.
-type eagerFakeRows struct {
-	data []Translatable
-	pos  int
-}
-
-func (r *eagerFakeRows) Next() bool {
-	if r.pos >= len(r.data) {
-		return false
+// eagerDB answers every query with rows (or queryErr), letting the eager-load
+// grouping logic be exercised without a real driver.
+func eagerDB(dialect database.Dialect, rows []Translatable, queryErr error) *databasetest.Fake {
+	return &databasetest.Fake{
+		DialectValue: dialect,
+		QueryFunc: func(context.Context, string, []any) (database.Rows, error) {
+			if queryErr != nil {
+				return nil, queryErr
+			}
+			data := make([][]any, len(rows))
+			for i, r := range rows {
+				data[i] = []any{r.ID, r.UserID, r.TranslatableID, r.Translatable, r.Locale, r.Content, r.UpdatedAt, r.CreatedAt}
+			}
+			return databasetest.NewRows(data...), nil
+		},
 	}
-	r.pos++
-	return true
 }
 
-func (r *eagerFakeRows) Scan(dest ...any) error {
-	row := r.data[r.pos-1]
-	*(dest[0].(*uuid.UUID)) = row.ID
-	*(dest[1].(**uuid.UUID)) = row.UserID
-	*(dest[2].(*uuid.UUID)) = row.TranslatableID
-	*(dest[3].(*string)) = row.Translatable
-	*(dest[4].(*string)) = row.Locale
-	*(dest[5].(*string)) = row.Content
-	*(dest[6].(**time.Time)) = row.UpdatedAt
-	*(dest[7].(*time.Time)) = row.CreatedAt
-	return nil
+func lastCall(t *testing.T, db *databasetest.Fake) databasetest.Call {
+	t.Helper()
+	calls := db.Calls()
+	require.NotEmpty(t, calls)
+	return calls[len(calls)-1]
 }
-
-func (r *eagerFakeRows) Close() error { return nil }
-func (r *eagerFakeRows) Err() error   { return nil }
-
-type eagerFakeDB struct {
-	dialect  database.Dialect
-	rows     []Translatable
-	queryErr error
-
-	lastQuery string
-	lastArgs  []any
-	queryN    int
-}
-
-func (d *eagerFakeDB) Query(ctx context.Context, q string, args ...any) (database.Rows, error) {
-	d.queryN++
-	d.lastQuery = q
-	d.lastArgs = args
-	if d.queryErr != nil {
-		return nil, d.queryErr
-	}
-	return &eagerFakeRows{data: d.rows}, nil
-}
-
-func (d *eagerFakeDB) QueryRow(ctx context.Context, q string, args ...any) database.Row { return nil }
-func (d *eagerFakeDB) Exec(ctx context.Context, q string, args ...any) (database.Result, error) {
-	return nil, nil
-}
-func (d *eagerFakeDB) Connect(ctx context.Context, dsn string) error   { return nil }
-func (d *eagerFakeDB) Close() error                                    { return nil }
-func (d *eagerFakeDB) Ping(ctx context.Context) error                  { return nil }
-func (d *eagerFakeDB) Begin(ctx context.Context) (database.Tx, error)  { return nil, nil }
-func (d *eagerFakeDB) Dialect() database.Dialect                       { return d.dialect }
-func (d *eagerFakeDB) DriverName() string                              { return "fake" }
-func (d *eagerFakeDB) Introspector() database.SchemaIntrospector       { return nil }
 
 func newTranslation(resType string, resID uuid.UUID, locale string) Translatable {
 	return Translatable{
@@ -101,13 +64,13 @@ func TestGetTranslationsForResources_GroupsInSingleQuery(t *testing.T) {
 		newTranslation("post", postID2, "en"),
 	}
 
-	db := &eagerFakeDB{dialect: &sqlite.SQLiteDialect{}, rows: rows}
+	db := eagerDB(&sqlite.SQLiteDialect{}, rows, nil)
 	svc := NewTranslatableService(db, &Config{SupportedLocales: []string{"en", "fr", "es", "de"}, DefaultLocale: "en"})
 
 	grouped, err := svc.GetTranslationsForResources(context.Background(), "post", []uuid.UUID{postID1, postID2})
 	require.NoError(t, err)
 
-	assert.Equal(t, 1, db.queryN, "eager-load must issue exactly one query")
+	assert.Equal(t, 1, len(db.Calls()), "eager-load must issue exactly one query")
 	assert.Len(t, grouped[postID1], 4)
 	assert.Len(t, grouped[postID2], 1)
 
@@ -117,30 +80,30 @@ func TestGetTranslationsForResources_GroupsInSingleQuery(t *testing.T) {
 	}
 	assert.Equal(t, []string{"en", "fr", "es", "de"}, locales, "per-resource locales preserved in row order")
 
-	assert.Contains(t, db.lastQuery, "IN", "resource ids filtered with a single IN clause")
-	assert.Equal(t, []any{"post", postID1, postID2}, db.lastArgs)
+	assert.Contains(t, lastCall(t, db).Query, "IN", "resource ids filtered with a single IN clause")
+	assert.Equal(t, []any{"post", postID1, postID2}, lastCall(t, db).Args)
 }
 
 func TestGetTranslationsForResources_DeduplicatesIDs(t *testing.T) {
 	postID := uuid.New()
-	db := &eagerFakeDB{dialect: &postgres.PostgresDialect{}, rows: nil}
+	db := eagerDB(&postgres.PostgresDialect{}, nil, nil)
 	svc := NewTranslatableService(db, &Config{SupportedLocales: []string{"en"}, DefaultLocale: "en"})
 
 	_, err := svc.GetTranslationsForResources(context.Background(), "post", []uuid.UUID{postID, postID, postID})
 	require.NoError(t, err)
 
-	assert.Equal(t, []any{"post", postID}, db.lastArgs, "duplicate ids collapse to a single placeholder")
-	assert.True(t, strings.Contains(db.lastQuery, "$1"), "postgres dialect uses numbered placeholders")
+	assert.Equal(t, []any{"post", postID}, lastCall(t, db).Args, "duplicate ids collapse to a single placeholder")
+	assert.True(t, strings.Contains(lastCall(t, db).Query, "$1"), "postgres dialect uses numbered placeholders")
 }
 
 func TestGetTranslationsForResources_EmptyIDsSkipsQuery(t *testing.T) {
-	db := &eagerFakeDB{dialect: &sqlite.SQLiteDialect{}}
+	db := eagerDB(&sqlite.SQLiteDialect{}, nil, nil)
 	svc := NewTranslatableService(db, &Config{SupportedLocales: []string{"en"}, DefaultLocale: "en"})
 
 	grouped, err := svc.GetTranslationsForResources(context.Background(), "post", nil)
 	require.NoError(t, err)
 	assert.Empty(t, grouped)
-	assert.Equal(t, 0, db.queryN, "no ids means no round-trip")
+	assert.Equal(t, 0, len(db.Calls()), "no ids means no round-trip")
 }
 
 func TestGetTranslations_SingleResource(t *testing.T) {
@@ -149,18 +112,18 @@ func TestGetTranslations_SingleResource(t *testing.T) {
 		newTranslation("post", postID, "en"),
 		newTranslation("post", postID, "fr"),
 	}
-	db := &eagerFakeDB{dialect: &sqlite.SQLiteDialect{}, rows: rows}
+	db := eagerDB(&sqlite.SQLiteDialect{}, rows, nil)
 	svc := NewTranslatableService(db, &Config{SupportedLocales: []string{"en", "fr"}, DefaultLocale: "en"})
 
 	got, err := svc.GetTranslations(context.Background(), "post", postID)
 	require.NoError(t, err)
 	assert.Len(t, got, 2)
-	assert.Equal(t, 1, db.queryN)
+	assert.Equal(t, 1, len(db.Calls()))
 }
 
 func TestGetTranslationsForResources_PropagatesQueryError(t *testing.T) {
 	postID := uuid.New()
-	db := &eagerFakeDB{dialect: &sqlite.SQLiteDialect{}, queryErr: errors.New("boom")}
+	db := eagerDB(&sqlite.SQLiteDialect{}, nil, errors.New("boom"))
 	svc := NewTranslatableService(db, &Config{SupportedLocales: []string{"en"}, DefaultLocale: "en"})
 
 	_, err := svc.GetTranslationsForResources(context.Background(), "post", []uuid.UUID{postID})

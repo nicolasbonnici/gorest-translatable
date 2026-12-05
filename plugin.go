@@ -1,21 +1,30 @@
 package translatable
 
 import (
+	"context"
+
 	"github.com/gofiber/fiber/v3"
+	"github.com/google/uuid"
 	"github.com/nicolasbonnici/gorest-translatable/migrations"
-	"github.com/nicolasbonnici/gorest/auth/jwt"
-	authmiddleware "github.com/nicolasbonnici/gorest/auth/middleware"
-	gorestconfig "github.com/nicolasbonnici/gorest/config"
 	"github.com/nicolasbonnici/gorest/database"
 	"github.com/nicolasbonnici/gorest/plugin"
 )
 
+const modulePath = "github.com/nicolasbonnici/gorest-translatable"
+
+var (
+	_ plugin.Plugin            = (*TranslatablePlugin)(nil)
+	_ plugin.EndpointSetup     = (*TranslatablePlugin)(nil)
+	_ plugin.ManifestProvider  = (*TranslatablePlugin)(nil)
+	_ plugin.MigrationProvider = (*TranslatablePlugin)(nil)
+	_ plugin.OpenAPIProvider   = (*TranslatablePlugin)(nil)
+)
+
 type TranslatablePlugin struct {
-	config         Config
-	db             database.Database
-	service        *TranslatableService
-	translator     Translator
-	authMiddleware fiber.Handler
+	config     Config
+	db         database.Database
+	service    *TranslatableService
+	translator Translator
 }
 
 func NewPlugin() plugin.Plugin {
@@ -26,63 +35,27 @@ func (p *TranslatablePlugin) Name() string {
 	return "translatable"
 }
 
-func (p *TranslatablePlugin) Initialize(config map[string]interface{}) error {
-	p.config = DefaultConfig()
-
-	if db, ok := config["database"].(database.Database); ok {
-		p.db = db
-		p.config.Database = db
+func (p *TranslatablePlugin) Manifest() plugin.Manifest {
+	return plugin.Manifest{
+		Version: plugin.ModuleVersion(modulePath),
+		GoREST:  ">=0.8.0 <0.9.0",
+		WriteRoutes: []plugin.Route{
+			{Method: fiber.MethodPost, Path: "/translations"},
+			{Method: fiber.MethodPut, Path: "/translations/:id"},
+			{Method: fiber.MethodDelete, Path: "/translations/:id"},
+			{Method: fiber.MethodPost, Path: "/translations/:type/:id/translate"},
+		},
 	}
+}
 
-	if allowedTypes, ok := config["allowed_types"].([]interface{}); ok {
-		types := make([]string, 0, len(allowedTypes))
-		for _, t := range allowedTypes {
-			if str, ok := t.(string); ok {
-				types = append(types, str)
-			}
-		}
-		if len(types) > 0 {
-			p.config.AllowedTypes = types
-		}
-	}
-
-	if supportedLocales, ok := config["supported_locales"].([]interface{}); ok {
-		locales := make([]string, 0, len(supportedLocales))
-		for _, l := range supportedLocales {
-			if str, ok := l.(string); ok {
-				locales = append(locales, str)
-			}
-		}
-		if len(locales) > 0 {
-			p.config.SupportedLocales = locales
-		}
-	}
-
-	if defaultLocale, ok := config["default_locale"].(string); ok {
-		p.config.DefaultLocale = defaultLocale
-	}
-
-	if paginationLimit, ok := config["pagination_limit"].(int); ok {
-		p.config.PaginationLimit = paginationLimit
-	}
-
-	if maxPaginationLimit, ok := config["max_pagination_limit"].(int); ok {
-		p.config.MaxPaginationLimit = maxPaginationLimit
-	}
-
-	if maxContentLength, ok := config["max_content_length"].(int); ok {
-		p.config.MaxContentLength = maxContentLength
-	}
-
-	if appCfg, ok := config["config"].(*gorestconfig.Config); ok && appCfg.Auth.Enabled && p.db != nil {
-		jwtSvc := jwt.NewService(appCfg.Auth.JWTSecret, appCfg.Auth.JWTTTL)
-		p.authMiddleware = authmiddleware.AuthMiddleware(jwtSvc, p.db)
-	}
-
-	if err := p.config.Validate(); err != nil {
+func (p *TranslatablePlugin) Initialize(raw map[string]any) error {
+	cfg, env, err := plugin.DecodeConfig[Config](raw)
+	if err != nil {
 		return err
 	}
-
+	cfg.Database = env.DB
+	cfg.AuthMiddleware = env.AuthMiddleware()
+	p.config, p.db = *cfg, env.DB
 	p.service = NewTranslatableService(p.db, &p.config)
 	return nil
 }
@@ -91,14 +64,23 @@ func (p *TranslatablePlugin) GetService() *TranslatableService {
 	return p.service
 }
 
-func (p *TranslatablePlugin) SetTranslator(t Translator) {
-	p.translator = t
+// The four methods below make the plugin itself the translation store a
+// dependent plugin (gorest-ai) receives through plugin.Env.Deps, so it reads
+// and writes translations through this plugin rather than its table.
+
+func (p *TranslatablePlugin) DefaultLocale() string   { return p.service.DefaultLocale() }
+func (p *TranslatablePlugin) TargetLocales() []string { return p.service.TargetLocales() }
+
+func (p *TranslatablePlugin) SourceContent(ctx context.Context, resourceType string, resourceID uuid.UUID, locale string) (string, error) {
+	return p.service.SourceContent(ctx, resourceType, resourceID, locale)
 }
 
-func (p *TranslatablePlugin) Handler() fiber.Handler {
-	return func(c fiber.Ctx) error {
-		return c.Next()
-	}
+func (p *TranslatablePlugin) UpsertContent(ctx context.Context, resourceType string, resourceID uuid.UUID, locale, content string, userID *uuid.UUID) error {
+	return p.service.UpsertContent(ctx, resourceType, resourceID, locale, content, userID)
+}
+
+func (p *TranslatablePlugin) SetTranslator(t Translator) {
+	p.translator = t
 }
 
 func (p *TranslatablePlugin) SetupEndpoints(router fiber.Router) error {
@@ -106,16 +88,12 @@ func (p *TranslatablePlugin) SetupEndpoints(router fiber.Router) error {
 		return nil
 	}
 
-	RegisterRoutes(router, p.db, &p.config, &p.translator, p.authMiddleware)
+	RegisterRoutes(router, p.db, &p.config, &p.translator)
 	return nil
 }
 
-func (p *TranslatablePlugin) MigrationSource() interface{} {
+func (p *TranslatablePlugin) MigrationSource() any {
 	return migrations.GetMigrations()
-}
-
-func (p *TranslatablePlugin) Dependencies() []string {
-	return []string{}
 }
 
 func (p *TranslatablePlugin) MigrationDependencies() []string {

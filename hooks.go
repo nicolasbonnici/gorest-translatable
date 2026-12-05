@@ -27,24 +27,24 @@ func NewTranslatableHooks(db database.Database, config *Config) *TranslatableHoo
 
 func (h *TranslatableHooks) CreateHook(c fiber.Ctx, dto TranslatableCreateDTO, model *Translatable) error {
 	if _, err := uuid.Parse(dto.TranslatableID); err != nil {
-		return fiber.NewError(400, "translatable_id must be a valid UUID")
+		return fiber.NewError(fiber.StatusBadRequest, "translatable_id must be a valid UUID")
 	}
 
 	if !h.config.IsAllowedType(dto.Translatable) {
-		return fiber.NewError(400, "translatable type is not allowed")
+		return fiber.NewError(fiber.StatusBadRequest, "translatable type is not allowed")
 	}
 
 	if !h.config.IsSupportedLocale(dto.Locale) {
-		return fiber.NewError(400, "locale is not supported")
+		return fiber.NewError(fiber.StatusBadRequest, "locale is not supported")
 	}
 
 	content := strings.TrimSpace(dto.Content)
 	if content == "" {
-		return fiber.NewError(400, "content cannot be empty")
+		return fiber.NewError(fiber.StatusBadRequest, "content cannot be empty")
 	}
 
 	if len(content) > h.config.MaxContentLength {
-		return fiber.NewError(400, "content exceeds maximum length")
+		return fiber.NewError(fiber.StatusBadRequest, "content exceeds maximum length")
 	}
 
 	model.Content = sanitizeContent(content)
@@ -59,16 +59,16 @@ func (h *TranslatableHooks) CreateHook(c fiber.Ctx, dto TranslatableCreateDTO, m
 
 func (h *TranslatableHooks) UpdateHook(c fiber.Ctx, dto TranslatableUpdateDTO, model *Translatable) error {
 	if !h.config.IsSupportedLocale(dto.Locale) {
-		return fiber.NewError(400, "locale is not supported")
+		return fiber.NewError(fiber.StatusBadRequest, "locale is not supported")
 	}
 
 	content := strings.TrimSpace(dto.Content)
 	if content == "" {
-		return fiber.NewError(400, "content cannot be empty")
+		return fiber.NewError(fiber.StatusBadRequest, "content cannot be empty")
 	}
 
 	if len(content) > h.config.MaxContentLength {
-		return fiber.NewError(400, "content exceeds maximum length")
+		return fiber.NewError(fiber.StatusBadRequest, "content exceeds maximum length")
 	}
 
 	model.Content = sanitizeContent(content)
@@ -79,11 +79,11 @@ func (h *TranslatableHooks) UpdateHook(c fiber.Ctx, dto TranslatableUpdateDTO, m
 
 	existing, err := h.getTranslatable(ctx, id)
 	if err != nil {
-		return fiber.NewError(404, "Translation not found")
+		return fiber.NewError(fiber.StatusNotFound, "Translation not found")
 	}
 
 	if userID != nil && existing.UserID != nil && *existing.UserID != *userID {
-		return fiber.NewError(403, "You can only update your own translations")
+		return fiber.NewError(fiber.StatusForbidden, "You can only update your own translations")
 	}
 
 	return nil
@@ -95,11 +95,11 @@ func (h *TranslatableHooks) DeleteHook(c fiber.Ctx, id any) error {
 
 	existing, err := h.getTranslatable(ctx, id)
 	if err != nil {
-		return fiber.NewError(404, "Translation not found")
+		return fiber.NewError(fiber.StatusNotFound, "Translation not found")
 	}
 
 	if userID != nil && existing.UserID != nil && *existing.UserID != *userID {
-		return fiber.NewError(403, "You can only delete your own translations")
+		return fiber.NewError(fiber.StatusForbidden, "You can only delete your own translations")
 	}
 
 	return nil
