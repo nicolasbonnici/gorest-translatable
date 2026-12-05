@@ -2,6 +2,7 @@ package translatable
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/nicolasbonnici/gorest/database"
@@ -129,4 +130,47 @@ func (s *TranslatableService) GetTranslationsForResources(ctx context.Context, r
 	}
 
 	return grouped, rows.Err()
+}
+
+// SourceContent returns the content of one resource in one locale. It is the
+// read side of the store gorest-ai translates through, and returns
+// sql.ErrNoRows when that locale has no row.
+func (s *TranslatableService) SourceContent(ctx context.Context, resourceType string, resourceID uuid.UUID, locale string) (string, error) {
+	sql, args, err := query.New(s.db.Dialect()).
+		Select("content").
+		From((Translatable{}).TableName()).
+		Where(query.Eq("translatable", resourceType)).
+		Where(query.Eq("translatable_id", resourceID)).
+		Where(query.Eq("locale", locale)).
+		Limit(1).
+		Build()
+	if err != nil {
+		return "", err
+	}
+	var content string
+	if err := s.db.QueryRow(ctx, sql, args...).Scan(&content); err != nil {
+		return "", err
+	}
+	return content, nil
+}
+
+// UpsertContent writes the content of one resource in one locale, replacing
+// an existing row for the same resource and locale.
+func (s *TranslatableService) UpsertContent(ctx context.Context, resourceType string, resourceID uuid.UUID, locale, content string, userID *uuid.UUID) error {
+	now := time.Now()
+	var owner any
+	if userID != nil {
+		owner = *userID
+	}
+	sql, args, err := query.New(s.db.Dialect()).
+		Insert((Translatable{}).TableName()).
+		Columns("id", "user_id", "translatable", "translatable_id", "locale", "content", "created_at", "updated_at").
+		Values(uuid.New(), owner, resourceType, resourceID, locale, content, now, now).
+		OnConflictUpdate([]string{"translatable_id", "translatable", "locale"}, "content", "updated_at").
+		Build()
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(ctx, sql, args...)
+	return err
 }

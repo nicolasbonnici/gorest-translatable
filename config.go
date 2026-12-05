@@ -3,18 +3,29 @@ package translatable
 import (
 	"errors"
 	"fmt"
+	"github.com/gofiber/fiber/v3"
+	"github.com/nicolasbonnici/gorest/rbac"
 
 	"github.com/nicolasbonnici/gorest/database"
 )
 
 type Config struct {
-	Database           database.Database
-	AllowedTypes       []string `json:"allowed_types" yaml:"allowed_types"`
-	SupportedLocales   []string `json:"supported_locales" yaml:"supported_locales"`
-	DefaultLocale      string   `json:"default_locale" yaml:"default_locale"`
-	PaginationLimit    int      `json:"pagination_limit" yaml:"pagination_limit"`
-	MaxPaginationLimit int      `json:"max_pagination_limit" yaml:"max_pagination_limit"`
-	MaxContentLength   int      `json:"max_content_length" yaml:"max_content_length"`
+	Database           database.Database `json:"-" yaml:"-"`
+	AllowedTypes       []string          `json:"allowed_types" yaml:"allowed_types"`
+	SupportedLocales   []string          `json:"supported_locales" yaml:"supported_locales"`
+	DefaultLocale      string            `json:"default_locale" yaml:"default_locale"`
+	PaginationLimit    int               `json:"pagination_limit" yaml:"pagination_limit"`
+	MaxPaginationLimit int               `json:"max_pagination_limit" yaml:"max_pagination_limit"`
+	MaxContentLength   int               `json:"max_content_length" yaml:"max_content_length"`
+
+	// Reads are public; every mutation requires one of WriteRoles or the
+	// superuser role.
+	WriteRoles    []string            `json:"write_roles" yaml:"write_roles"`
+	SuperuserRole string              `json:"superuser_role" yaml:"superuser_role"`
+	RoleHierarchy map[string][]string `json:"role_hierarchy" yaml:"role_hierarchy"`
+
+	// AuthMiddleware comes from the host's auth config, not from YAML.
+	AuthMiddleware fiber.Handler `json:"-" yaml:"-"`
 }
 
 func (c *Config) Validate() error {
@@ -124,12 +135,29 @@ func (c *Config) IsSupportedLocale(locale string) bool {
 }
 
 func DefaultConfig() Config {
-	return Config{
+	var c Config
+	c.SetDefaults()
+	return c
+}
+
+func (c *Config) SetDefaults() {
+	*c = Config{
 		AllowedTypes:       []string{"post"},
 		SupportedLocales:   []string{"en", "fr", "es"},
 		DefaultLocale:      "en",
 		PaginationLimit:    20,
 		MaxPaginationLimit: 100,
 		MaxContentLength:   10240,
+		WriteRoles:         []string{"writer"},
+		SuperuserRole:      "admin",
+	}
+}
+
+func (c *Config) chains() rbac.ChainConfig {
+	return rbac.ChainConfig{
+		AuthMiddleware: c.AuthMiddleware,
+		RoleHierarchy:  c.RoleHierarchy,
+		SuperuserRole:  c.SuperuserRole,
+		WriteRoles:     c.WriteRoles,
 	}
 }
